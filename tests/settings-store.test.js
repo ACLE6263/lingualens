@@ -46,6 +46,8 @@ test('部分保存保留窗口防截屏保护和重译快捷键', () => {
   const store = new SettingsStore({ filePath, safeStorage: fakeSafeStorage });
   store.save({
     captureProtection: true,
+    quietCapture: true,
+    adaptiveLive: true,
     retranslateHotkey: 'Ctrl+Alt+V',
     google: { endpoint: 'https://example.test/translate' },
     ollama: { baseUrl: 'http://localhost:12345', model: 'custom-model' },
@@ -56,7 +58,42 @@ test('部分保存保留窗口防截屏保护和重译快捷键', () => {
   reopened.save({ inputPanelTargetLanguage: 'ja', ollama: { model: 'new-model' } });
   assert.equal(reopened.getRuntimeSettings().captureProtection, true);
   assert.equal(reopened.getRuntimeSettings().retranslateHotkey, 'Ctrl+Alt+V');
+  assert.equal(reopened.getRuntimeSettings().quietCapture, true);
+  assert.equal(reopened.getRuntimeSettings().adaptiveLive, true);
   assert.equal(reopened.getRuntimeSettings().google.endpoint, 'https://example.test/translate');
   assert.deepEqual(reopened.getRuntimeSettings().ollama, { baseUrl: 'http://localhost:12345', model: 'new-model' });
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('invalid refresh settings cannot cause rapid polling or disable change detection', () => {
+  for (const invalid of [null, 'bad', Infinity, NaN]) {
+    const result = mergeSettings({ liveIntervalMs: invalid, frameChangeThreshold: invalid });
+    assert.equal(result.liveIntervalMs, 1500);
+    assert.equal(result.frameChangeThreshold, 0.025);
+  }
+  assert.equal(mergeSettings({liveIntervalMs: 10}).liveIntervalMs, 500);
+  assert.equal(mergeSettings({liveIntervalMs: 2 ** 31}).liveIntervalMs, 1500);
+});
+
+test('failed writes leave the last successful preferences and encrypted key intact', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { SettingsStore } = require('../lib/settings-store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingualens-write-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, 'demo.json');
+  const store = new SettingsStore({ filePath, safeStorage: {
+    isEncryptionAvailable: () => true,
+    encryptString: s => Buffer.from(s),
+    decryptString: b => b.toString(),
+  } });
+  store.save({ targetLanguage: 'ja', openai: { apiKey: 'fixture' } });
+  const before = fs.readFileSync(filePath);
+  fs.mkdirSync(filePath + '.tmp');
+  assert.throws(() => store.save({ targetLanguage: 'de' }));
+  assert.deepEqual(fs.readFileSync(filePath), before);
+  assert.equal(store.getRuntimeSettings().targetLanguage, 'ja');
+  assert.equal(store.getRuntimeSettings().openai.apiKey, 'fixture');
+  assert.equal(store.getPublicSettings().openai.apiKeyEncrypted, undefined);
 });

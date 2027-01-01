@@ -34,6 +34,8 @@ button { color: inherit; }
 .icon-button.danger:hover { background: #c43d4e; }
 main { height: calc(100vh - 46px); padding: 22px; overflow: auto; }
 .hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 18px; }
+.capture-actions { display: grid; gap: 7px; flex: 0 0 138px; }
+#subtitleButton { font-size: 13px; padding: 7px; }
 .hero h1 { margin: 4px 0 5px; font-size: clamp(24px, 5vw, 34px); letter-spacing: -1.2px; }
 .hero p { margin: 0; color: var(--muted); font-size: 13px; }
 .eyebrow { color: #8fa6ff; font-size: 10px; font-weight: 800; letter-spacing: 1.5px; }

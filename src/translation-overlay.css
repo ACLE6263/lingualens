@@ -19,6 +19,18 @@ html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background:
   color: #f8faff; background: rgba(10, 14, 23, 0.9); white-space: pre-wrap;
   font-size: clamp(13px, 2.2vw, 19px); line-height: 1.6; backdrop-filter: blur(15px);
 }
+.overlay-stage.caption { border-radius: 12px; background: rgba(10, 14, 23, .88); }
+.overlay-stage.caption .overlay-fallback {
+  display: grid; align-items: safe center; padding: 7px 42px 7px 16px; text-align: center;
+  background: transparent; backdrop-filter: none; line-height: 1.28; overflow-wrap: anywhere;
+}
+.caption.waiting .overlay-fallback { color: #aeb8ca; }
+.compact .overlay-toolbar strong, .compact .live-badge { display: none; }
+.overlay-stage.compact .overlay-toolbar { padding: 0; }
+.compact:not(.caption) .overlay-fallback { padding: 6px 36px 6px 8px; }
+.compact:not(.caption) .overlay-toolbar { opacity: .5; }
+.compact:not(.caption) .overlay-toolbar:hover { opacity: 1; }
+.overlay-stage.waiting:not(.caption) { background: transparent; box-shadow: none; }
 .overlay-toolbar {
   position: absolute; z-index: 2; top: 5px; right: 5px; display: flex; align-items: center; gap: 7px;
   height: 25px; padding-left: 8px; overflow: hidden; border: 1px solid rgba(255, 255, 255, 0.1);

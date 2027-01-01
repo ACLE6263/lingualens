@@ -153,6 +153,7 @@ elements.speakButton.addEventListener('click', async () => {
       language: elements.targetLanguageSelect.value,
     });
     if (sequence !== translateSequence) return;
+    if (!isSpeaking && result?.ok) return; // 极短的语音可能已经收到 done。
     if (!result?.ok) {
       elements.statusText.textContent = `朗读失败：${result?.error ?? '未知错误'}`;
       renderSpeaking(false);

@@ -20,6 +20,8 @@ html, body {
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.34); backdrop-filter: blur(16px);
   pointer-events: none;
 }
+.hint button { pointer-events: auto; cursor: pointer; border: 0; border-radius: 12px; padding: 4px 9px; background: #303b55; color: #eaf0ff; }
+.hint button:hover { background: #485878; }
 .hint strong { font-size: 13px; }
 .hint span { color: #9aa6bd; font-size: 12px; }
 .size-badge {

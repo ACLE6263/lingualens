@@ -24,7 +24,10 @@
           <h1>看见，即翻译。</h1>
           <p>本地 OCR、原位覆盖，并可持续监听固定区域的画面变化。</p>
         </div>
-        <button id="captureButton" class="primary-button"><span>⌖</span>开始截取</button>
+        <div class="capture-actions">
+          <button id="captureButton" class="primary-button"><span>⌖</span>开始截取</button>
+          <button id="subtitleButton" class="secondary-button" title="框选字幕区，持续识别并在选区旁显示译文">框选实时字幕</button>
+        </div>
       </section>
 
       <section class="status-card">
@@ -98,6 +101,14 @@
             <option value="rus">仅俄语</option>
           </select>
         </label>
+        <div class="checkbox-row">
+          <label><input id="quietCaptureInput" type="checkbox" />无打扰模式</label>
+          <span class="checkbox-hint">框选和重译时不切换焦点，译文自动覆盖原区域。可从托盘打开完整结果。</span>
+        </div>
+        <div class="checkbox-row">
+          <label><input id="adaptiveLiveInput" type="checkbox" />静止时降低刷新频率</label>
+          <span class="checkbox-hint">原位实时翻译连续 3 次画面不变后，刷新间隔最多增加 0.8 秒。框选实时字幕始终按原间隔检测。</span>
+        </div>
         <label>实时翻译刷新间隔
           <select id="liveIntervalInput">
             <option value="800">0.8 秒（高性能设备）</option>

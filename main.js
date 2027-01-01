@@ -21,13 +21,15 @@ const { computeBlockBackgrounds } = require('./lib/block-background');
 const { getForegroundCaptureBounds } = require('./lib/capture-bounds');
 const { createFrameSignature } = require('./lib/frame-signature');
 const { preprocessBgraBitmap } = require('./lib/image-preprocess');
-const { isValidAccelerator } = require('./lib/accelerator');
+const { saveWithHotkeys } = require('./lib/hotkey-settings');
+const { captionBounds } = require('./lib/subtitles');
 const { LiveTranslationSession } = require('./lib/live-translation-session');
-const { groupLinesIntoParagraphs } = require('./lib/ocr-layout');
+const { recognizeAndTranslate, resultFields } = require('./lib/recognition');
 const { OcrService } = require('./lib/ocr-service');
 const { SettingsStore } = require('./lib/settings-store');
 const { TtsService } = require('./lib/tts-service');
-const { translateBlocks, translateText } = require('./lib/translation-service');
+const translationService = require('./lib/translation-service');
+const { translateText } = translationService;
 const { createTrayIconBuffer } = require('./lib/tray-icon');
 
 const DEFAULT_WINDOW_SIZE = { width: 560, height: 700 };
@@ -39,12 +41,17 @@ const startHidden = process.argv.includes(HIDDEN_STARTUP_FLAG);
 let captureWindow = null;
 let captureWindowLoadPromise = null;
 let captureStarting = false;
+let resultRevision = 0;
 let captureProcessing = false;
 let activeCaptureDisplay = null;
+let selectingSubtitles = false;
+let captureEscapeRegistered = false;
 let lastCaptureSelection = null;
 let fullScreenTranslationStarting = false;
 let resultWindow = null;
 let translationOverlayWindow = null;
+let pendingOverlay = null;
+let captionArea = null;
 let inputPanelWindow = null;
 let tray = null;
 let settingsStore = null;
@@ -105,6 +112,7 @@ function createResultWindow() {
       resultWindow.hide();
     }
   });
+  resultWindow.on('show', () => sendResultState({}));
   resultWindow.on('closed', () => { resultWindow = null; });
   resultWindow.webContents.on('did-finish-load', () => sendResultState(currentSession));
   return resultWindow;
@@ -129,6 +137,7 @@ function ensureCaptureWindow(display) {
     window.setAlwaysOnTop(true, 'screen-saver');
     window.on('closed', () => {
       if (captureWindow === window) {
+        releaseCaptureEscape();
         captureWindow = null;
         captureWindowLoadPromise = null;
         activeCaptureDisplay = null;
@@ -152,7 +161,20 @@ function ensureCaptureWindow(display) {
   return captureWindowLoadPromise ?? Promise.resolve(captureWindow);
 }
 
+function releaseCaptureEscape() {
+  if (captureEscapeRegistered) globalShortcut.unregister('Escape');
+  captureEscapeRegistered = false;
+}
+
+function cancelCapture() {
+  if (!activeCaptureDisplay) return;
+  hideCaptureWindow();
+  sendResultState({ phase: 'ready', message: '已取消截取。按快捷键或点击“开始截取”重试。', progress: 0, error: null });
+}
+
 function hideCaptureWindow() {
+  releaseCaptureEscape();
+  selectingSubtitles = false;
   activeCaptureDisplay = null;
   if (captureWindow && !captureWindow.isDestroyed()) captureWindow.hide();
 }
@@ -182,7 +204,7 @@ function placeResultWindow(selectionBounds) {
 
 function sendResultState(state) {
   currentSession = { ...currentSession, ...state };
-  if (resultWindow && !resultWindow.isDestroyed() && !resultWindow.webContents.isLoading()) {
+  if (resultWindow && !resultWindow.isDestroyed() && resultWindow.isVisible() && !resultWindow.webContents.isLoading()) {
     resultWindow.webContents.send('result:state', currentSession);
   }
 }
@@ -212,7 +234,7 @@ function setOverlayMouseEvents(window, ignore) {
 
 function startOverlayHoverWatcher() {
   stopOverlayHoverWatcher();
-  overlayAcceptsMouse = true;
+  setOverlayMouseEvents(translationOverlayWindow, true);
   overlayHoverWatcher = setInterval(() => {
     const window = translationOverlayWindow;
     if (!window || window.isDestroyed()) {
@@ -221,7 +243,8 @@ function startOverlayHoverWatcher() {
     }
     const bounds = window.getBounds();
     const cursor = screen.getCursorScreenPoint();
-    const inToolbar = cursor.x >= bounds.x + bounds.width - OVERLAY_TOOLBAR_HIT_AREA.width
+    const toolbarWidth = pendingOverlay?.compact || captionArea ? 36 : OVERLAY_TOOLBAR_HIT_AREA.width;
+    const inToolbar = cursor.x >= bounds.x + bounds.width - toolbarWidth
       && cursor.x <= bounds.x + bounds.width
       && cursor.y >= bounds.y
       && cursor.y <= bounds.y + OVERLAY_TOOLBAR_HIT_AREA.height;
@@ -281,7 +304,7 @@ async function getForegroundWindowRect() {
 function applyContentProtection(window) {
   if (!window || window.isDestroyed()) return;
   try {
-    window.setContentProtection(Boolean(settingsStore?.getRuntimeSettings()?.captureProtection));
+    window.setContentProtection(Boolean(settingsStore?.getPublicSettings()?.captureProtection));
   } catch {
   }
 }
@@ -299,9 +322,9 @@ function rectsIntersect(a, b) {
 
 // 防截屏保护关闭时的"防套娃"兜底：截图前隐藏与截取目标重叠的自身可见窗口，
 // 截完立即恢复。只有重叠的窗口才隐藏（例如实时翻译时放在选区旁的结果窗口
-// 不会闪烁）；覆盖层与选区完全重合，实时翻译的每个刷新周期会短暂闪现原文。
+// 不会闪烁）。原位覆盖仍会短暂露出原文，选区旁的字幕条无需隐藏。
 async function captureDisplayWithoutOwnWindows(display, targetBounds) {
-  if (settingsStore?.getRuntimeSettings()?.captureProtection) {
+  if (settingsStore?.getPublicSettings()?.captureProtection) {
     return captureDisplay(display);
   }
   const windows = [translationOverlayWindow, resultWindow, inputPanelWindow]
@@ -432,14 +455,15 @@ function stopLiveTranslation() {
   if (liveTranslationSession?.isRunning()) liveTranslationSession.stop();
 }
 
-async function startCapture() {
+async function startCapture(subtitles = false) {
   if (fullScreenTranslationStarting || captureProcessing) return;
   if (captureWindow && !captureWindow.isDestroyed() && captureWindow.isVisible()) {
-    captureWindow.focus();
+    if (captureWindow.isFocusable()) captureWindow.focus();
     return;
   }
   if (captureStarting) return;
 
+  resultRevision++;
   captureStarting = true;
   stopLiveTranslation();
   closeTranslationOverlay();
@@ -459,8 +483,18 @@ async function startCapture() {
     ]);
     const screenshot = createCapturePreviewDataUrl(screenshotImage);
     activeCaptureDisplay = display;
+    selectingSubtitles = subtitles;
+    const quiet = subtitles || settingsStore.getPublicSettings().quietCapture;
+    window.setFocusable(!quiet);
+    if (quiet) {
+      // A non-activating selector cannot receive keydown. Only own Esc while it is visible.
+      try { captureEscapeRegistered = globalShortcut.register('Escape', cancelCapture); }
+      catch { captureEscapeRegistered = false; }
+    }
     window.webContents.send('capture:init', {
       screenshot,
+      escapeAvailable: !quiet || captureEscapeRegistered,
+      subtitles,
       displayBounds: display.bounds,
       previousSelection: lastCaptureSelection?.displayId === display.id
         ? lastCaptureSelection.selection
@@ -471,8 +505,11 @@ async function startCapture() {
       message: '拖动鼠标框选需要翻译的区域。',
       progress: 0.2,
     });
-    window.show();
-    window.focus();
+    if (quiet) window.showInactive();
+    else {
+      window.show();
+      window.focus();
+    }
   } catch (error) {
     hideCaptureWindow();
     sendResultState({
@@ -485,65 +522,44 @@ async function startCapture() {
     captureStarting = false;
   }
 }
-async function translateOcrResult(ocrResult, settings) {
-  const sourceText = String(ocrResult.text ?? '').trim();
-  if (!sourceText) {
-    return { sourceText: '', translatedText: '', translatedBlocks: [], provider: '', detectedSource: '' };
-  }
 
-  if (ocrResult.lines.length > 0) {
-    // 行合并成段后按段翻译：句子完整、请求数大幅减少、覆盖层不再互相压盖。
-    const translatedBlocks = await translateBlocks(groupLinesIntoParagraphs(ocrResult.lines, ocrResult.imageSize), settings);
-    const providers = [...new Set(
-      translatedBlocks.map((block) => block.provider).filter((provider) => provider && provider !== 'Original'),
-    )];
-    return {
-      sourceText,
-      translatedText: translatedBlocks.map((block) => block.translatedText).join('\n'),
-      translatedBlocks,
-      provider: providers.join(' + ') || '原文回退',
-      detectedSource: translatedBlocks.find((block) => block.detectedSource)?.detectedSource ?? '',
-    };
-  }
-
-  const translation = await translateText(sourceText, settings);
-  return {
-    sourceText,
-    translatedText: translation.text,
-    translatedBlocks: [],
-    provider: translation.provider,
-    detectedSource: translation.detectedSource,
-  };
-}
-
-async function recognizeAndTranslate(imageBuffer, settings, { onProgress, onTranslate } = {}) {
-  const ocrResult = await ocrService.recognize(
-    imageBuffer,
-    settings.ocrLanguages,
-    onProgress,
-  );
-  if (!ocrResult.text.trim()) {
-    return {
-      ocrResult,
-      sourceText: '',
-      translatedText: '',
-      translatedBlocks: [],
-      provider: '',
-      detectedSource: '',
-    };
-  }
-  onTranslate?.(ocrResult);
-  return { ocrResult, ...await translateOcrResult(ocrResult, settings) };
+function runRecognition(image, settings, { live = false, statusBounds, isCurrent }) {
+  const activity = live ? { liveRunning: true, liveStatus: 'processing' } : {};
+  return recognizeAndTranslate(prepareImageForOcr(image), settings, {
+    ocrService,
+    translation: translationService,
+    isCurrent,
+    onProgress: ({ label, value }) => {
+      if (!isCurrent()) return;
+      sendResultState({ ...activity, phase: 'ocr', progress: value, message: live ? '实时翻译：' + label : label });
+      if (statusBounds) showFullScreenStatus(statusBounds, label);
+    },
+    onTranslate: ({ text, confidence, lines }) => {
+      const action = live ? '实时翻译：正在处理 ' : '正在翻译 ';
+      sendResultState({
+        ...activity,
+        phase: 'translate',
+        message: action + (lines.length || 1) + ' 个文本块…',
+        sourceText: text.trim(),
+        confidence,
+        ocrLineCount: lines.length,
+        progress: 1,
+      });
+      if (statusBounds) showFullScreenStatus(statusBounds, '正在翻译屏幕文字…');
+    },
+  });
 }
 
 async function startFullScreenTranslation() {
   if (fullScreenTranslationStarting || captureStarting || captureProcessing) return;
 
+  const revision = ++resultRevision;
   fullScreenTranslationStarting = true;
   let captureBounds = null;
   try {
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     const foregroundRect = await getForegroundWindowRect();
+    if (revision !== resultRevision) return;
     if (!foregroundRect) throw new Error('无法确定前台窗口，请切换到要翻译的窗口后再试。');
     captureBounds = getForegroundCaptureBounds(
       display.bounds, screen.dipToScreenRect(null, display.bounds), foregroundRect,
@@ -567,60 +583,32 @@ async function startFullScreenTranslation() {
     });
 
     const screenshot = await captureRegionImage(captureBounds, display, true);
+    if (revision !== resultRevision) return;
     const settings = settingsStore.getRuntimeSettings();
     showFullScreenStatus(captureBounds, '正在识别屏幕文字…');
-    const result = await recognizeAndTranslate(
-      prepareImageForOcr(screenshot),
-      settings,
-      {
-        onProgress: (progress) => {
-          sendResultState({
-            phase: 'ocr',
-            message: progress.label,
-            progress: progress.value,
-          });
-          showFullScreenStatus(captureBounds, progress.label);
-        },
-        onTranslate: (ocrResult) => {
-          sendResultState({
-            phase: 'translate',
-            message: '正在翻译 ' + (ocrResult.lines.length || 1) + ' 个文本块…',
-            sourceText: ocrResult.text.trim(),
-            confidence: ocrResult.confidence,
-            ocrLineCount: ocrResult.lines.length,
-            progress: 1,
-          });
-          showFullScreenStatus(captureBounds, '正在翻译屏幕文字…');
-        },
-      },
-    );
+    const result = await runRecognition(screenshot, settings, {
+      statusBounds: captureBounds,
+      isCurrent: () => revision === resultRevision,
+    });
+    if (revision !== resultRevision) return;
     const imageDataUrl = createCapturePreviewDataUrl(screenshot);
     currentSelectionSignature = createImageSignature(screenshot);
     liveSkippedFrames = 0;
 
     sendResultState({
-      phase: result.sourceText ? 'complete' : 'empty',
+      ...resultFields(result),
       message: result.sourceText ? '全屏翻译完成' : '未识别到屏幕文字',
       imageDataUrl,
       selectionBounds: captureBounds,
-      progress: 1,
-      sourceText: result.sourceText,
-      translatedText: result.translatedText,
-      translatedBlocks: result.translatedBlocks,
-      detectedSource: result.detectedSource,
-      provider: result.provider,
-      confidence: result.ocrResult.confidence,
-      ocrLineCount: result.ocrResult.lines.length,
       liveRunning: false,
       liveStatus: 'idle',
-      error: null,
     });
 
     if (result.sourceText) {
       const sizedBlocks = computeBlockBackgrounds(
-        screenshot.toBitmap(),
-        screenshot.getSize().width,
-        screenshot.getSize().height,
+        currentSelectionSignature.data,
+        currentSelectionSignature.width,
+        currentSelectionSignature.height,
         result.translatedBlocks,
       );
       showTranslationOverlay(captureBounds, {
@@ -632,6 +620,7 @@ async function startFullScreenTranslation() {
       showFullScreenStatus(captureBounds, '未识别到前台窗口文字');
     }
   } catch (error) {
+    if (revision !== resultRevision) return;
     const message = error instanceof Error ? error.message : String(error);
     sendResultState({
       phase: 'error',
@@ -645,8 +634,9 @@ async function startFullScreenTranslation() {
   }
 }
 async function finishCapture(payload, display) {
-  if (!payload?.imageDataUrl || !payload?.bounds) throw new Error('截取区域无效。');
+  const subtitles = selectingSubtitles;
   hideCaptureWindow();
+  if (!payload?.imageDataUrl || !payload?.bounds) throw new Error('截取区域无效。');
   stopLiveTranslation();
   closeTranslationOverlay();
 
@@ -661,9 +651,21 @@ async function finishCapture(payload, display) {
       height: payload.bounds.height,
     },
   };
+  resultRevision++;
   captureProcessing = true;
   try {
-    await processCapture(capturedImage, payload.bounds, payload.imageDataUrl);
+    if (subtitles) {
+      currentSelectionSignature = null;
+      resultWindow?.hide();
+      sendResultState({
+        phase: 'empty', selectionBounds: payload.bounds, imageDataUrl: payload.imageDataUrl,
+        sourceText: '', translatedText: '', translatedBlocks: [], error: null, provider: '',
+        confidence: null, ocrLineCount: 0, progress: 0, liveUpdatedAt: null,
+      });
+      startLiveTranslation(true);
+    } else {
+      await processCapture(capturedImage, payload.bounds, payload.imageDataUrl);
+    }
   } finally {
     captureProcessing = false;
   }
@@ -685,29 +687,40 @@ async function retranslateLastCapture() {
     x: display.bounds.x + selection.x,
     y: display.bounds.y + selection.y,
   };
+  const revision = ++resultRevision;
   captureProcessing = true;
   try {
-    const captureWasVisible = Boolean(activeCaptureDisplay);
+    const captureWasVisible = Boolean(activeCaptureDisplay || translationOverlayWindow?.isVisible());
     hideCaptureWindow();
     stopLiveTranslation();
     closeTranslationOverlay();
     if (captureWasVisible) {
       await new Promise((resolve) => setTimeout(resolve, OWN_WINDOW_HIDE_SETTLE_MS));
     }
+    if (revision !== resultRevision) return;
     const image = await captureRegionImage(bounds, display);
+    if (revision !== resultRevision) return;
     await processCapture(image, bounds, image.toDataURL());
+  } catch (error) {
+    if (revision === resultRevision) throw error;
   } finally {
     captureProcessing = false;
   }
 }
 
 async function processCapture(image, bounds, imageDataUrl) {
+  const revision = resultRevision;
   currentSelectionSignature = createImageSignature(image);
   liveSkippedFrames = 0;
 
-  placeResultWindow(bounds);
-  resultWindow.show();
-  resultWindow.focus();
+  const settings = settingsStore.getRuntimeSettings();
+  if (settings.quietCapture) {
+    resultWindow?.hide();
+  } else {
+    placeResultWindow(bounds);
+    resultWindow.show();
+    resultWindow.focus();
+  }
   sendResultState({
     phase: 'ocr',
     message: '正在识别文字…',
@@ -728,53 +741,23 @@ async function processCapture(image, bounds, imageDataUrl) {
     liveUpdatedAt: null,
   });
 
-  const settings = settingsStore.getRuntimeSettings();
   try {
-    const result = await recognizeAndTranslate(
-      prepareImageForOcr(image),
-      settings,
-      {
-        onProgress: (progress) => sendResultState({
-          phase: 'ocr',
-          message: progress.label,
-          progress: progress.value,
-        }),
-        onTranslate: (ocrResult) => sendResultState({
-          phase: 'translate',
-          message: `正在翻译 ${ocrResult.lines.length || 1} 个文本块…`,
-          sourceText: ocrResult.text.trim(),
-          confidence: ocrResult.confidence,
-          ocrLineCount: ocrResult.lines.length,
-          progress: 1,
-        }),
-      },
-    );
-
+    const result = await runRecognition(image, settings, {
+      isCurrent: () => revision === resultRevision,
+    });
+    if (revision !== resultRevision) return;
+    sendResultState({
+      ...resultFields(result),
+      message: result.sourceText ? '翻译完成' : '没有识别到文字，请重新框选更清晰的区域。',
+    });
     if (!result.sourceText) {
-      sendResultState({
-        phase: 'empty',
-        message: '没有识别到文字，请重新框选更清晰的区域。',
-        confidence: result.ocrResult.confidence,
-        ocrLineCount: result.ocrResult.lines.length,
-        progress: 1,
-      });
+      if (settings.quietCapture) showFullScreenStatus(bounds, '未识别到文字，请重新框选');
       return;
     }
-
-    sendResultState({
-      phase: 'complete',
-      message: '翻译完成',
-      progress: 1,
-      sourceText: result.sourceText,
-      translatedText: result.translatedText,
-      translatedBlocks: result.translatedBlocks,
-      detectedSource: result.detectedSource,
-      provider: result.provider,
-      confidence: result.ocrResult.confidence,
-      ocrLineCount: result.ocrResult.lines.length,
-      error: null,
-    });
+    if (settings.quietCapture) showTranslationOverlay();
   } catch (error) {
+    if (revision !== resultRevision) return;
+    if (settings.quietCapture) showFullScreenStatus(bounds, '翻译失败，请从托盘查看详情');
     sendResultState({
       phase: 'error',
       message: '处理失败',
@@ -787,6 +770,7 @@ async function retryTranslation(sourceText) {
   const text = String(sourceText ?? '').trim();
   if (!text) throw new Error('没有可翻译的文字。');
   stopLiveTranslation();
+  const revision = ++resultRevision;
 
   sendResultState({
     phase: 'translate',
@@ -796,7 +780,17 @@ async function retryTranslation(sourceText) {
     translatedBlocks: [],
     error: null,
   });
-  const translation = await translateText(text, settingsStore.getRuntimeSettings());
+  let translation;
+  try {
+    translation = await translateText(text, settingsStore.getRuntimeSettings());
+  } catch (error) {
+    if (revision === resultRevision) {
+      closeTranslationOverlay();
+      sendResultState({ phase: 'error', message: '翻译失败', error: error.message ?? String(error) });
+    }
+    throw error;
+  }
+  if (revision !== resultRevision) return translation;
   sendResultState({
     phase: 'complete',
     message: '翻译完成',
@@ -812,6 +806,10 @@ async function retryTranslation(sourceText) {
 
 function getOverlayPayload() {
   return {
+    compact: currentSession.subtitles || settingsStore.getPublicSettings().quietCapture,
+    caption: Boolean(captionArea),
+    notice: currentSession.liveRunning && currentSession.liveStatus === 'error' ? '更新失败，正在重试…' : '',
+    subtitles: currentSession.subtitles,
     text: currentSession.translatedText ?? '',
     blocks: Array.isArray(currentSession.translatedBlocks) ? currentSession.translatedBlocks : [],
     liveRunning: Boolean(currentSession.liveRunning),
@@ -819,9 +817,10 @@ function getOverlayPayload() {
 }
 
 function updateTranslationOverlay() {
-  if (translationOverlayWindow && !translationOverlayWindow.isDestroyed()
-    && !translationOverlayWindow.webContents.isLoading()) {
-    translationOverlayWindow.webContents.send('overlay:update', getOverlayPayload());
+  if (!translationOverlayWindow || translationOverlayWindow.isDestroyed()) return;
+  pendingOverlay = getOverlayPayload();
+  if (!translationOverlayWindow.webContents.isLoading()) {
+    translationOverlayWindow.webContents.send('overlay:update', pendingOverlay);
   }
 }
 
@@ -830,6 +829,7 @@ function showFullScreenStatus(bounds, message) {
     text: '',
     blocks: [],
     liveRunning: false,
+    compact: settingsStore.getPublicSettings().quietCapture,
     status: message,
   });
 }
@@ -906,7 +906,9 @@ function showInputPanel() {
 }
 
 function showTranslationOverlay(bounds = currentSession.selectionBounds, payload = getOverlayPayload()) {
-  if (!bounds || (!payload.text && payload.blocks.length === 0 && !payload.status)) return;
+  if (!bounds || (!payload.liveRunning && !payload.text && payload.blocks.length === 0 && !payload.status)) return;
+  if (payload.caption) bounds = captionArea;
+  pendingOverlay = payload;
 
   const overlayBounds = {
     x: Math.round(bounds.x),
@@ -916,6 +918,7 @@ function showTranslationOverlay(bounds = currentSession.selectionBounds, payload
   };
   if (translationOverlayWindow && !translationOverlayWindow.isDestroyed()) {
     translationOverlayWindow.setBounds(overlayBounds);
+    if (translationOverlayWindow.webContents.isLoading()) return;
     translationOverlayWindow.webContents.send('overlay:update', payload);
     translationOverlayWindow.showInactive();
     startOverlayHoverWatcher();
@@ -931,17 +934,27 @@ function showTranslationOverlay(bounds = currentSession.selectionBounds, payload
     resizable: false,
     movable: false,
     hasShadow: false,
+    focusable: false,
   }));
   hardenWindow(translationOverlayWindow);
   translationOverlayWindow.setAlwaysOnTop(true, 'floating');
   applyContentProtection(translationOverlayWindow);
   translationOverlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   // 覆盖层整体鼠标穿透（forward 保留 hover），工具栏悬停时由渲染进程切换回交互。
+  overlayAcceptsMouse = false;
   translationOverlayWindow.setIgnoreMouseEvents(true, { forward: true });
   translationOverlayWindow.loadFile(path.join(__dirname, 'src', 'translation-overlay.html'));
-  translationOverlayWindow.on('closed', () => { translationOverlayWindow = null; });
-  translationOverlayWindow.webContents.on('did-finish-load', () => {
-    translationOverlayWindow.webContents.send('overlay:init', payload);
+  const overlay = translationOverlayWindow;
+  overlay.on('closed', () => {
+    if (translationOverlayWindow === overlay) {
+      translationOverlayWindow = null;
+      pendingOverlay = null;
+      stopOverlayHoverWatcher();
+    }
+  });
+  overlay.webContents.on('did-finish-load', () => {
+    if (overlay !== translationOverlayWindow) return;
+    overlay.webContents.send('overlay:init', pendingOverlay);
     translationOverlayWindow.showInactive();
     startOverlayHoverWatcher();
   });
@@ -949,13 +962,13 @@ function showTranslationOverlay(bounds = currentSession.selectionBounds, payload
 
 function applyLiveResult(result, frame) {
   currentSelectionSignature = frame.signature;
-  const previewImageDataUrl = frame.image.toDataURL();
+  const previewImageDataUrl = createCapturePreviewDataUrl(frame.image);
   // 实时链路同样做无缝背景：用区域截图估计每个文本块的背景色。
-  if (result.translatedBlocks?.length) {
+  if (!captionArea && result.translatedBlocks?.length) {
     try {
       const size = frame.image.getSize();
       result.translatedBlocks = computeBlockBackgrounds(
-        frame.image.toBitmap(),
+        frame.signature.data,
         size.width,
         size.height,
         result.translatedBlocks,
@@ -963,55 +976,29 @@ function applyLiveResult(result, frame) {
     } catch {
     }
   }
-  if (!result.sourceText) {
-    sendResultState({
-      phase: 'empty',
-      message: '实时更新：当前画面没有识别到文字。',
-      imageDataUrl: previewImageDataUrl,
-      sourceText: '',
-      translatedText: '',
-      translatedBlocks: [],
-      provider: '',
-      detectedSource: '',
-      confidence: result.ocrResult.confidence,
-      ocrLineCount: result.ocrResult.lines.length,
-      progress: 1,
-      error: null,
-      liveRunning: true,
-      liveStatus: 'watching',
-      liveUpdatedAt: Date.now(),
-    });
-  } else {
-    sendResultState({
-      phase: 'complete',
-      message: '实时翻译已更新',
-      imageDataUrl: previewImageDataUrl,
-      sourceText: result.sourceText,
-      translatedText: result.translatedText,
-      translatedBlocks: result.translatedBlocks,
-      provider: result.provider,
-      detectedSource: result.detectedSource,
-      confidence: result.ocrResult.confidence,
-      ocrLineCount: result.ocrResult.lines.length,
-      progress: 1,
-      error: null,
-      liveRunning: true,
-      liveStatus: 'watching',
-      liveUpdatedAt: Date.now(),
-    });
-  }
+  sendResultState({
+    ...resultFields(result),
+    message: result.sourceText ? '实时翻译已更新' : '实时更新：当前画面没有识别到文字。',
+    imageDataUrl: previewImageDataUrl,
+    liveRunning: true,
+    liveStatus: 'watching',
+    liveUpdatedAt: Date.now(),
+  });
   updateTranslationOverlay();
 }
 
 function handleLiveStatus({ running, status }) {
   if (status === 'unchanged') {
     liveSkippedFrames += 1;
+    const recovered = currentSession.liveStatus === 'error';
     sendResultState({
+      ...(recovered ? { phase: currentSession.translatedText ? 'complete' : 'empty', error: null } : {}),
       liveRunning: true,
       liveStatus: 'watching',
       liveSkippedFrames,
-      message: `实时监听中 · 已跳过 ${liveSkippedFrames} 个未变化画面`,
+      message: `实时监听中 · 已跳过 ${liveSkippedFrames} 帧`,
     });
+    if (recovered) updateTranslationOverlay();
     return;
   }
   if (status === 'processing') {
@@ -1025,6 +1012,7 @@ function handleLiveStatus({ running, status }) {
   }
   if (status === 'started') {
     sendResultState({
+      phase: currentSession.translatedText ? 'complete' : 'empty',
       liveRunning: true,
       liveStatus: 'watching',
       liveSkippedFrames,
@@ -1039,9 +1027,13 @@ function handleLiveStatus({ running, status }) {
     return;
   }
   if (!running && status === 'stopped') {
+    if (currentSession.subtitles || !currentSession.translatedText) closeTranslationOverlay();
+    captionArea = null;
     sendResultState({
       liveRunning: false,
       liveStatus: 'stopped',
+      phase: currentSession.translatedText ? 'complete' : 'empty',
+      subtitles: false,
       message: '实时翻译已停止',
     });
     updateTranslationOverlay();
@@ -1051,39 +1043,21 @@ function handleLiveStatus({ running, status }) {
 function handleLiveError(error) {
   // 按会话实际状态上报，避免迟到的错误把已停止的 UI 改回"运行中"。
   sendResultState({
+    phase: 'error',
     liveRunning: liveTranslationSession?.isRunning() ?? false,
     liveStatus: liveTranslationSession?.isRunning() ? 'error' : 'stopped',
     message: liveTranslationSession?.isRunning() ? '实时翻译更新失败，仍会继续监听。' : '实时翻译已停止',
     error: error instanceof Error ? error.message : String(error),
   });
+  updateTranslationOverlay();
 }
 
 function createLiveTranslationSession() {
   const settings = settingsStore.getRuntimeSettings();
   liveTranslationSession = new LiveTranslationSession({
     captureFrame: captureRegion,
-    processFrame: async (frame) => recognizeAndTranslate(
-      prepareImageForOcr(frame.image),
-      settingsStore.getRuntimeSettings(),
-      {
-        onProgress: (progress) => sendResultState({
-          phase: 'ocr',
-          liveRunning: true,
-          liveStatus: 'processing',
-          message: `实时翻译：${progress.label}`,
-          progress: progress.value,
-        }),
-        onTranslate: (ocrResult) => sendResultState({
-          phase: 'translate',
-          liveRunning: true,
-          liveStatus: 'processing',
-          message: `实时翻译：正在处理 ${ocrResult.lines.length || 1} 个文本块…`,
-          sourceText: ocrResult.text.trim(),
-          confidence: ocrResult.confidence,
-          ocrLineCount: ocrResult.lines.length,
-          progress: 1,
-        }),
-      },
+    processFrame: (frame, _bounds, isCurrent) => runRecognition(
+      frame.image, settingsStore.getRuntimeSettings(), { live: true, isCurrent },
     ),
     onResult: applyLiveResult,
     onStatus: handleLiveStatus,
@@ -1098,19 +1072,34 @@ function toggleLiveTranslation() {
     liveTranslationSession.stop();
     return { running: false };
   }
-  if (!currentSession.selectionBounds) throw new Error('请先截取一个需要实时翻译的区域。');
-  if (!currentSession.sourceText && !currentSession.translatedText) {
-    throw new Error('当前区域还没有可用的识别结果。');
-  }
+  if (captureStarting || captureProcessing || activeCaptureDisplay || fullScreenTranslationStarting
+    || currentSession.phase === 'translate') throw new Error('请等待本次翻译完成。');
+  return startLiveTranslation(false);
+}
+
+function startLiveTranslation(subtitles) {
+  const bounds = currentSession.selectionBounds;
+  if (!bounds) throw new Error('请先截取一个需要实时翻译的区域。');
+  resultRevision++;
+  captionArea = subtitles ? captionBounds(bounds, screen.getDisplayNearestPoint(getBoundsCenter(bounds)).bounds) : null;
+  liveTranslationSession.subtitles = subtitles;
+  sendResultState({ subtitles });
 
   const settings = settingsStore.getRuntimeSettings();
   liveSkippedFrames = 0;
   liveTranslationSession.intervalMs = settings.liveIntervalMs;
+  liveTranslationSession.adaptive = settings.adaptiveLive;
   liveTranslationSession.changeThreshold = settings.frameChangeThreshold;
   liveTranslationSession.start(currentSession.selectionBounds, {
     initialSignature: currentSelectionSignature,
   });
   showTranslationOverlay();
+  if (subtitles) {
+    const generation = liveTranslationSession.generation;
+    setTimeout(() => {
+      if (liveTranslationSession.generation === generation) liveTranslationSession.refreshOnce().catch(handleLiveError);
+    }, OWN_WINDOW_HIDE_SETTLE_MS);
+  }
   return { running: true };
 }
 
@@ -1214,7 +1203,9 @@ function unregisterHotkey(key) {
 
 function showFatalError(error) {
   const window = createResultWindow();
-  window.show();
+  if (settingsStore?.getPublicSettings().quietCapture) {
+    tray?.displayBalloon({ title: 'LinguaLens', content: error.message ?? String(error), iconType: 'warning' });
+  } else window.show();
   sendResultState({
     phase: 'error',
     message: '操作失败',
@@ -1253,6 +1244,8 @@ function updateTrayMenu() {
     { label: `截取并翻译 (${settings.hotkey})`, click: () => startCapture().catch(showFatalError) },
     { label: `重译上次选区 (${settings.retranslateHotkey})`, click: () => retranslateLastCapture().catch(showFatalError) },
     { label: `输入翻译（中 → 英） (${settings.inputHotkey})`, click: () => showInputPanel() },
+    { label: '框选实时字幕', click: () => startCapture(true).catch(showFatalError) },
+    { label: '停止实时翻译并关闭覆盖层', click: () => { stopLiveTranslation(); closeTranslationOverlay(); } },
     { label: '打开 LinguaLens', click: () => createResultWindow().show() },
     { type: 'separator' },
     {
@@ -1270,15 +1263,10 @@ function registerIpcHandlers() {
     if (event.sender !== captureWindow?.webContents || !activeCaptureDisplay) return;
     finishCapture(payload, activeCaptureDisplay).catch(showFatalError);
   });
-  ipcMain.on('capture:cancel', () => {
-    hideCaptureWindow();
-    sendResultState({
-      phase: 'ready',
-      message: '已取消截取。按快捷键或点击“开始截取”重试。',
-      progress: 0,
-      error: null,
-    });
+  ipcMain.on('capture:cancel', (event) => {
+    if (event.sender === captureWindow?.webContents) cancelCapture();
   });
+  ipcMain.handle('app:start-subtitles', () => startCapture(true));
   ipcMain.handle('app:full-screen-translate', async () => {
     await startFullScreenTranslation();
     return { ok: true };
@@ -1314,43 +1302,15 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('settings:get', () => settingsStore.getPublicSettings());
   ipcMain.handle('settings:save', (_event, nextSettings) => {
-    for (const { key, label } of hotkeys) {
-      const value = nextSettings?.[key];
-      if (value !== undefined && !isValidAccelerator(value)) {
-        return { ok: false, error: `${label}快捷键「${value}」格式无效：需要"修饰键+按键"的组合，例如 Ctrl+Alt+J。` };
-      }
-    }
-
-    const changedHotkeys = hotkeys
-      .filter(({ key }) => nextSettings?.[key] !== undefined)
-      .map((hotkey) => ({
-        ...hotkey,
-        previous: registeredHotkeys.get(hotkey.key),
-        accelerator: String(nextSettings[hotkey.key]).trim(),
-      }))
-      .filter(({ previous, accelerator }) => previous !== accelerator);
-    for (const { key } of changedHotkeys) unregisterHotkey(key);
-    let saved;
-    try {
-      for (const hotkey of changedHotkeys) {
-        if (!registerHotkey(hotkey, hotkey.accelerator)) {
-          return { ok: false, error: `${hotkey.label}快捷键 ${hotkey.accelerator} 无法注册，请换一个组合。` };
-        }
-      }
-      saved = settingsStore.save(nextSettings);
-    } finally {
-      if (!saved) {
-        for (const { key } of changedHotkeys) unregisterHotkey(key);
-        for (const hotkey of changedHotkeys) {
-          if (hotkey.previous && !registerHotkey(hotkey, hotkey.previous)) {
-            reportHotkeyFailure(hotkey.label, hotkey.previous);
-          }
-        }
-      }
-    }
+    const result = saveWithHotkeys(nextSettings, {
+      hotkeys, registeredHotkeys, registerHotkey, unregisterHotkey, reportHotkeyFailure, settingsStore,
+    });
+    if (!result.ok) return result;
+    const { saved, hotkeysChanged } = result;
     applyAllContentProtection();
-    if (changedHotkeys.length) updateTrayMenu();
+    if (hotkeysChanged) updateTrayMenu();
     if (liveTranslationSession?.isRunning()) {
+      liveTranslationSession.adaptive = saved.adaptiveLive;
       liveTranslationSession.changeThreshold = saved.frameChangeThreshold;
       liveTranslationSession.setIntervalMs(saved.liveIntervalMs);
     }
@@ -1358,7 +1318,11 @@ function registerIpcHandlers() {
   });
   ipcMain.on('clipboard:write', (_event, text) => clipboard.writeText(String(text ?? '')));
   ipcMain.on('overlay:show', () => showTranslationOverlay());
-  ipcMain.on('overlay:close', () => closeTranslationOverlay());
+  ipcMain.on('overlay:close', (event) => {
+    if (event.sender !== translationOverlayWindow?.webContents) return;
+    if (currentSession.subtitles) stopLiveTranslation();
+    closeTranslationOverlay();
+  });
   ipcMain.on('overlay:set-mouse-events', (event, ignore) => {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (window) setOverlayMouseEvents(window, Boolean(ignore));

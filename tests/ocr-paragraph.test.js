@@ -62,3 +62,14 @@ test('empty and invalid lines are ignored', () => {
   assert.equal(groups.length, 1);
   assert.equal(groups[0].text, 'valid text');
 });
+
+test('OCR reading order uses actual y and x coordinates even for shuffled input', () => {
+  const bottom = line('b', 'second line', 100, 136, 400, 30);
+  const top = line('a', 'first line', 100, 100, 400, 30);
+  const right = line('c', 'another column', 650, 260, 240, 30);
+  const left = line('d', 'left entry', 30, 260, 240, 30);
+  const lines = [right, bottom, left, top];
+  const result = groupLinesIntoParagraphs(lines, { width: 1000, height: 1000 });
+  assert.deepEqual(result.map(block => block.text), ['first line second line', 'left entry', 'another column']);
+  assert.deepEqual(lines.map(l => l.id), ['c', 'b', 'd', 'a']);
+});

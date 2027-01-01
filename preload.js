@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('linguaLens', {
   onResultState: (callback) => subscribe('result:state', callback),
   onOverlayInit: (callback) => subscribe('overlay:init', callback),
   onOverlayUpdate: (callback) => subscribe('overlay:update', callback),
+  startSubtitles: () => ipcRenderer.invoke('app:start-subtitles'),
   startCapture: () => ipcRenderer.invoke('app:start-capture'),
   startFullScreenTranslation: () => ipcRenderer.invoke('app:full-screen-translate'),
   retryTranslation: (sourceText) => ipcRenderer.invoke('translation:retry', sourceText),

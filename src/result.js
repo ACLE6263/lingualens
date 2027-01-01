@@ -1,4 +1,7 @@
 const elements = {
+  subtitleButton: document.querySelector('#subtitleButton'),
+  quietCaptureInput: document.querySelector('#quietCaptureInput'),
+  adaptiveLiveInput: document.querySelector('#adaptiveLiveInput'),
   captureButton: document.querySelector('#captureButton'),
   captureProtectionInput: document.querySelector('#captureProtectionInput'),
   closeButton: document.querySelector('#closeButton'),
@@ -42,6 +45,7 @@ const elements = {
 };
 
 let currentState = {};
+let languageChange = 0;
 let pinned = false;
 let settings = null;
 
@@ -62,10 +66,12 @@ function updateMeta(state = currentState) {
 }
 
 function render(state) {
+  const sourceChanged = state.sourceText !== currentState.sourceText
+    || state.imageDataUrl !== currentState.imageDataUrl || state.liveUpdatedAt !== currentState.liveUpdatedAt;
   currentState = state;
   elements.statusText.textContent = state.message ?? '等待截取';
   // 翻译流程进行中时自动收起设置面板，避免面板盖住结果或误以为弹出设置。
-  if (['capture', 'selecting', 'ocr', 'translate'].includes(state.phase)
+  if (!state.liveRunning && ['capture', 'selecting', 'ocr', 'translate'].includes(state.phase)
     && elements.settingsPanel.classList.contains('open')) {
     closeSettings();
   }
@@ -82,10 +88,10 @@ function render(state) {
   }
 
   if (state.imageDataUrl) {
-    elements.previewImage.src = state.imageDataUrl;
+    if (elements.previewImage.getAttribute('src') !== state.imageDataUrl) elements.previewImage.src = state.imageDataUrl;
     elements.previewCard.hidden = false;
   }
-  if (typeof state.sourceText === 'string') elements.sourceText.value = state.sourceText;
+  if (sourceChanged && typeof state.sourceText === 'string') elements.sourceText.value = state.sourceText;
   if (state.translatedText) {
     elements.translatedText.textContent = state.translatedText;
     elements.translatedText.classList.remove('empty');
@@ -102,23 +108,32 @@ function render(state) {
   elements.confidenceText.textContent = confidenceParts.join(' · ');
   elements.providerText.textContent = [state.provider, state.liveRunning ? '实时' : ''].filter(Boolean).join(' · ');
 
-  const hasSource = Boolean(elements.sourceText.value.trim());
   const hasTranslation = Boolean(state.translatedText);
   const hasBlocks = Array.isArray(state.translatedBlocks) && state.translatedBlocks.length > 0;
-  const translating = state.phase === 'translate' || state.liveStatus === 'processing';
   const captureBusy = ['capture', 'selecting'].includes(state.phase);
   elements.captureButton.disabled = captureBusy;
+  elements.subtitleButton.disabled = captureBusy || (!state.liveRunning && ['ocr', 'translate'].includes(state.phase));
+  elements.subtitleButton.textContent = state.subtitles && state.liveRunning ? '停止实时字幕' : '框选实时字幕';
+  elements.subtitleButton.classList.toggle('live-active', Boolean(state.subtitles && state.liveRunning));
   elements.captureButton.textContent = state.phase === 'capture'
     ? '正在准备截取…'
     : state.phase === 'selecting' ? '正在框选…' : '⌖ 开始截取';
-  elements.retryButton.disabled = !hasSource || translating || state.liveRunning;
+  updateRetryButton();
   elements.copyButton.disabled = !hasTranslation;
-  elements.overlayButton.disabled = (!hasTranslation && !hasBlocks) || !state.selectionBounds;
-  elements.liveButton.disabled = !state.selectionBounds || (!hasSource && !state.liveRunning);
+  elements.overlayButton.disabled = Boolean(state.subtitles) || (!hasTranslation && !hasBlocks) || !state.selectionBounds;
+  elements.liveButton.disabled = !state.liveRunning && (!state.selectionBounds || captureBusy
+    || ['ocr', 'translate'].includes(state.phase));
   elements.liveButton.textContent = state.liveRunning ? '停止实时翻译' : '开始实时翻译';
   elements.liveButton.classList.toggle('live-active', Boolean(state.liveRunning));
   updateMeta(state);
 }
+
+function updateRetryButton() {
+  const busy = ['capture', 'selecting', 'ocr', 'translate'].includes(currentState.phase);
+  elements.retryButton.disabled = busy || currentState.liveRunning || !elements.sourceText.value.trim();
+}
+
+elements.sourceText.addEventListener('input', updateRetryButton);
 
 function setProviderFields(provider) {
   elements.openaiFields.classList.toggle('visible', provider === 'openai');
@@ -133,6 +148,8 @@ async function openSettings() {
   elements.inputHotkeyInput.value = settings.inputHotkey ?? 'Shift+Alt+R';
   elements.ocrLanguagesInput.value = settings.ocrLanguages;
   elements.liveIntervalInput.value = String(settings.liveIntervalMs);
+  elements.quietCaptureInput.checked = Boolean(settings.quietCapture);
+  elements.adaptiveLiveInput.checked = Boolean(settings.adaptiveLive);
   elements.captureProtectionInput.checked = Boolean(settings.captureProtection);
   elements.openaiBaseUrlInput.value = settings.openai.baseUrl;
   elements.openaiModelInput.value = settings.openai.model;
@@ -155,6 +172,14 @@ function closeSettings() {
   elements.settingsPanel.setAttribute('aria-hidden', 'true');
 }
 
+elements.subtitleButton.addEventListener('click', async () => {
+  try {
+    if (currentState.subtitles && currentState.liveRunning) await window.linguaLens.toggleLiveTranslation();
+    else await window.linguaLens.startSubtitles();
+  } catch (error) {
+    toast(error.message ?? String(error));
+  }
+});
 elements.captureButton.addEventListener('click', async () => {
   try {
     await window.linguaLens.startCapture();
@@ -212,6 +237,8 @@ elements.settingsForm.addEventListener('submit', async (event) => {
       ocrLanguages: elements.ocrLanguagesInput.value,
       liveIntervalMs: Number(elements.liveIntervalInput.value),
       frameChangeThreshold: settings.frameChangeThreshold,
+      quietCapture: elements.quietCaptureInput.checked,
+      adaptiveLive: elements.adaptiveLiveInput.checked,
       captureProtection: elements.captureProtectionInput.checked,
       translationProvider: provider,
       google: settings.google,
@@ -241,11 +268,16 @@ elements.settingsForm.addEventListener('submit', async (event) => {
 });
 
 elements.targetLanguageSelect.addEventListener('change', async () => {
+  const sequence = ++languageChange;
   const language = elements.targetLanguageSelect.value;
+  let previous = settings?.targetLanguage;
   const languageName = elements.targetLanguageSelect.selectedOptions[0]?.textContent ?? language;
   try {
     const current = await window.linguaLens.getSettings();
+    if (sequence !== languageChange) return;
+    previous = current.targetLanguage;
     const result = await window.linguaLens.saveSettings({ targetLanguage: language });
+    if (sequence !== languageChange) return;
     if (!result.ok) {
       elements.targetLanguageSelect.value = current.targetLanguage;
       toast(result.error ?? '保存失败');
@@ -258,18 +290,21 @@ elements.targetLanguageSelect.addEventListener('change', async () => {
       try {
         await window.linguaLens.retryTranslation(source);
       } catch (error) {
-        toast(error.message ?? String(error));
+        if (sequence === languageChange) toast(error.message ?? String(error));
       }
     } else {
       toast(`目标语言：${languageName}`);
     }
   } catch (error) {
+    if (sequence !== languageChange) return;
+    if (previous) elements.targetLanguageSelect.value = previous;
     toast(error.message ?? String(error));
   }
 });
 
 window.linguaLens.onResultState(render);
 window.linguaLens.getSettings().then((value) => {
+  if (languageChange) return;
   settings = value;
   elements.targetLanguageSelect.value = value.targetLanguage;
   updateMeta();

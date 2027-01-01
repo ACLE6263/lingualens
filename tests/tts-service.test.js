@@ -378,3 +378,55 @@ test('partial EVENT lines are reassembled across chunk boundaries', async () => 
   assert.equal(result.voice, 'Microsoft Zira Desktop');
   service.dispose();
 });
+
+test('coalesced started and done notifications leave the speaker idle', async () => {
+  const { service, children, events } = createService();
+  const pending = service.speak('Hi', 'en');
+  children[0].emit('EVENT|ready\n');
+  await flush();
+  children[0].emit('EVENT|started|en-US|Voice\nEVENT|done\n');
+  assert.equal((await pending).ok, true);
+  assert.deepEqual(events.map(e => e.type), ['started', 'done']);
+  assert.equal(service.isSpeaking, false);
+  service.dispose();
+});
+
+test('stop after started but before awaiting speak cannot resurrect playback', async () => {
+  const { service, children } = createService();
+  const pending = service.speak('Hi', 'en');
+  children[0].emit('EVENT|ready\n');
+  await flush();
+  children[0].emit('EVENT|started|en-US|Voice\n');
+  service.stop();
+  await pending;
+  assert.equal(service.isSpeaking, false);
+  service.dispose();
+});
+
+test('two requests waiting for readiness send only the latest command', async () => {
+  const { service, children } = createService();
+  const a = service.speak('old', 'en');
+  const b = service.speak('new', 'en');
+  children.at(-1).emit('EVENT|ready\n');
+  await flush();
+  children.at(-1).emit('EVENT|started|en-US|Voice\n');
+  assert.equal((await b).ok, true);
+  assert.equal(children.at(-1).written.length, 1);
+  assert.equal((await a).ok, false);
+  service.dispose();
+});
+
+test('a host error while speaking resets state and reports failure once', async () => {
+  const { service, children, events } = createService();
+  const pending = service.speak('Hi', 'en');
+  const child = children[0];
+  child.emit('EVENT|ready\n');
+  await flush();
+  child.emit('EVENT|started|en-US|Voice\n');
+  await pending;
+  child.emitError(Error('broken pipe'));
+  child.emitExit(1);
+  assert.equal(service.isSpeaking, false);
+  assert.deepEqual(events.map(e => e.type), ['started', 'error']);
+  service.dispose();
+});

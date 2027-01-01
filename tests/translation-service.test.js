@@ -96,3 +96,36 @@ test('translations are cached separately for different endpoints and credentials
   await translate('/second', 'test-b');
   assert.equal(requests, 3);
 });
+
+test('a slow JSON body is still covered by the provider timeout after HTTP headers', async t => {
+  let fire;
+  let timerActive = false;
+  t.mock.method(global, 'setTimeout', callback => { fire = callback; timerActive = true; return 123; });
+  t.mock.method(global, 'clearTimeout', () => { timerActive = false; });
+  t.mock.method(global, 'fetch', async (_, { signal }) => ({
+    ok: true,
+    async json() {
+      if (timerActive) fire();
+      signal.throwIfAborted();
+      return { message: { content: 'late response' } };
+    },
+  }));
+  await assert.rejects(translateText('timeout probe', {
+    translationProvider: 'ollama', targetLanguage: 'en',
+    ollama: { model: 'fixture', baseUrl: 'http://localhost:1' },
+  }), /翻译请求超时/);
+  assert.equal(timerActive, false);
+});
+
+test('a chunk boundary never sends half an emoji or exceeds the requested maximum', () => {
+  const text = 'A'.repeat(270) + '🙂' + 'B'.repeat(200);
+  const chunks = chunkText(text, 450);
+  assert.equal(chunks.map(part => new URLSearchParams({ q: part }).get('q')).join(''), text);
+  assert.ok(chunkText('a'.repeat(450) + '。rest', 450).every(chunk => chunk.length <= 450));
+});
+
+test('Google empty or whitespace-only replies must not be cached as successes', () => {
+  assert.throws(() => parseGoogleResponse([[]]));
+  assert.throws(() => parseGoogleResponse([[['   ']]]));
+  assert.throws(() => parseGoogleClients5Response([['  ', 'en']]));
+});

@@ -143,6 +143,8 @@ canvas.addEventListener('lostpointercapture', (event) => {
   drawSelection();
 });
 
+const cancelButton = document.querySelector('#cancelButton');
+cancelButton.addEventListener('click', () => window.linguaLens.cancelCapture());
 window.addEventListener('contextmenu', (event) => event.preventDefault());
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
@@ -154,6 +156,8 @@ window.addEventListener('resize', resizeCanvas);
 window.linguaLens.onCaptureInit((payload) => {
   ready = false;
   resetDrag();
+  cancelButton.textContent = payload.escapeAvailable ? 'Esc 取消' : '点击取消';
+  document.querySelector('.hint strong').textContent = payload.subtitles ? '框选字幕区，松手开始监听' : '左键拖动框选';
   displayBounds = payload.displayBounds;
   previousSelection = payload.previousSelection;
   resizeCanvas();

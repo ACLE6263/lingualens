@@ -19,6 +19,21 @@ function render(payload = {}) {
   overlayStage.classList.toggle('status', Boolean(payload.status));
   overlayBlocks.replaceChildren();
 
+  overlayStage.classList.toggle('caption', Boolean(payload.caption));
+  overlayStage.classList.toggle('compact', Boolean(payload.compact));
+  const waiting = payload.liveRunning && !payload.text && !blocks.length && !payload.status;
+  overlayStage.classList.toggle('waiting', Boolean(waiting));
+  document.querySelector('#closeOverlayButton').title = payload.subtitles ? '停止实时字幕' : '关闭覆盖层';
+  if (payload.caption || waiting) {
+    overlayFallback.hidden = !payload.caption;
+    overlayFallback.textContent = payload.notice || payload.text || '等待字幕…';
+    overlayFallback.style.fontSize = '21px';
+    for (let size = 20; size >= 12 && overlayFallback.scrollHeight > overlayFallback.clientHeight; size--) {
+      overlayFallback.style.fontSize = size + 'px';
+    }
+    return;
+  }
+  overlayFallback.style.fontSize = '';
   if (blocks.length === 0) {
     overlayFallback.hidden = false;
     overlayFallback.textContent = payload.status || payload.text || '暂无译文';
